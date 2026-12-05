@@ -806,7 +806,8 @@ class Worker:
         result = {"run_id": identifier, "success": True, "stdout": "", "stderr": "",
                   "return_value": None, "error": None, "elapsed_ms": 0,
                   "truncated": {"stdout": False, "stderr": False, "return": False},
-                  "state": "preserved"}
+                  "state": "preserved",
+                  "python_version": sys.version.split()[0]}
         if frame.get("inventory"):
             # Inspection must not run the event loop, lookup namespace keys or
             # restore helper bindings: malicious dictionary keys can overload
