@@ -30,7 +30,7 @@ fn tools() -> &'static [Tool] {
 }
 
 fn build_tools() -> Vec<Tool> {
-    let output = json!({"type":"object","required":["run_id","success","stdout","stderr","return_value","error","elapsed_ms","truncated","state"],"properties":{"run_id":{"type":"string"},"success":{"type":"boolean"},"stdout":{"type":"string"},"stderr":{"type":"string"},"return_value":{},"error":{"type":["string","null"]},"elapsed_ms":{"type":"number"},"truncated":{"type":"object"},"state":{"enum":["preserved","cleared"]}}});
+    let output = json!({"type":"object","required":["run_id","success","stdout","stderr","return_value","error","elapsed_ms","truncated","state"],"properties":{"run_id":{"type":"string"},"success":{"type":"boolean"},"stdout":{"type":"string"},"stderr":{"type":"string"},"return_value":{},"error":{"type":["string","null"]},"elapsed_ms":{"type":"number"},"truncated":{"type":"object"},"state":{"enum":["preserved","cleared"]},"python_version":{"type":"string"}}});
     let mut execute = Tool::new(
         "execute_python",
         "Execute Python in a persistent trusted local worker with sh() and mcp.call()/mcp.acall() bridge helpers. Top-level await supported. timeout 0.01..3600s, code <=256KiB. reset restarts the worker, clearing variables/cwd/environment. Cancellation stops code and linked MCP calls; external effects may already have occurred.",
@@ -232,7 +232,12 @@ fn envelope(mut value: Value, error: bool) -> CallToolResponse {
             text.push_str(&format!("\n{error}"));
         }
         if value["state"] == "cleared" {
-            text.push_str("\nWorker state cleared.");
+            match value["python_version"].as_str() {
+                Some(version) => text.push_str(&format!(
+                    "\nWorker state cleared (Python {version})."
+                )),
+                None => text.push_str("\nWorker state cleared."),
+            }
         }
         if text.is_empty() {
             "Execution completed.".into()
@@ -477,5 +482,41 @@ impl ServerHandler for ReplServer {
             || value["success"] == false
             || value.get("error").is_some_and(|e| !e.is_null());
         Ok(envelope(value, error))
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    fn cleared(state: &str) -> Value {
+        json!({
+            "run_id": "r1",
+            "success": true,
+            "stdout": "",
+            "stderr": "",
+            "return_value": null,
+            "error": null,
+            "elapsed_ms": 1.0,
+            "truncated": {"stdout": false, "stderr": false, "return": false},
+            "state": state,
+        })
+    }
+
+    #[test]
+    fn envelope_reports_python_version_on_cleared_state() {
+        let mut value = cleared("cleared");
+        value["python_version"] = json!("3.12.16");
+        let response = envelope(value, false);
+        let text = format!("{response:?}");
+        assert!(text.contains("Python 3.12.16"), "text was {text}");
+    }
+
+    #[test]
+    fn envelope_omits_version_when_absent() {
+        let response = envelope(cleared("cleared"), false);
+        let text = format!("{response:?}");
+        assert!(text.contains("Worker state cleared."), "text was {text}");
+        assert!(!text.contains("Python "), "text was {text}");
     }
 }

@@ -22,6 +22,7 @@ import logging
 import multiprocessing
 import os
 import signal
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -294,7 +295,10 @@ class KernelSupervisor:
             success=False,
             exception=ExceptionInfo(
                 type="KernelRestarted",
-                message=f"{message}. All variables were cleared.",
+                message=(
+                    f"{message}. All variables were cleared. "
+                    f"(Python {sys.version.split()[0]})"
+                ),
                 traceback=f"KernelRestarted: {message}\n",
                 hints=["Re-run any setup code (imports, variables) before continuing"],
             ),
@@ -311,7 +315,8 @@ class KernelSupervisor:
                 category="kernel_restarted",
                 message=(
                     "Kernel was restarted since the previous call — all "
-                    "variables were cleared. Re-run setup code if needed."
+                    "variables were cleared. Re-run setup code if needed. "
+                    f"(Python {sys.version.split()[0]})"
                 ),
             ))
 
