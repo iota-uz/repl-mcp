@@ -153,6 +153,13 @@ they are not an OS containment guarantee.
 namespace values and reports skipped values. `restore(path)` validates the complete
 checkpoint before loading it. Imports, functions, native objects and active resources
 are not serializable through this contract. No automatic code replay or pickle loading.
+
+Setting `REPL_MCP_CHECKPOINT=/absolute/path/state.json` in the worker environment
+enables opt-in automatic checkpoints: after every successful cell the same bounded
+JSON snapshot is written atomically, and after an unexpected worker crash (not an
+explicit `reset: true`) the next execution restores it before running code.
+`snapshot_status()` reports the path and the last restore/checkpoint outcome.
+Checkpoint files may contain secrets and are created with mode 0600.
 `repl_history()` lists source IDs/line counts; `repl_source(run_id)` explicitly retrieves
 retained code. Source/linecache storage is capped at 64 runs and 1 MiB, never journalled.
 
