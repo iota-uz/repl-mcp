@@ -260,7 +260,9 @@ fn merge(
             if message.starts_with("unknown field") {
                 format!("Invalid configuration for server {name}: {message}")
             } else {
-                format!("Invalid configuration for server {name}; check documented fields and types")
+                format!(
+                    "Invalid configuration for server {name}; check documented fields and types"
+                )
             }
         })?;
         if cfg.disabled {
