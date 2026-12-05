@@ -147,6 +147,35 @@ def _smart_truncate(
     )
 
 
+def _is_internal_frame_file(filename: str) -> bool:
+    """True for files inside the repl_mcp package (helper plumbing)."""
+    try:
+        return Path(filename).resolve().is_relative_to(Path(__file__).resolve().parent)
+    except (OSError, ValueError):
+        return False
+
+
+def _strip_internal_frames(formatted: str) -> str:
+    """Drop traceback frame blocks whose file lives in the repl_mcp package."""
+    kept = []
+    skipping = False
+    for line in formatted.splitlines(keepends=True):
+        if line.lstrip().startswith('File "'):
+            try:
+                filename = line.split('"', 2)[1]
+            except IndexError:
+                filename = ""
+            skipping = _is_internal_frame_file(filename)
+            if not skipping:
+                kept.append(line)
+            continue
+        if skipping and line[:1] in (" ", "\t"):
+            continue
+        skipping = False
+        kept.append(line)
+    return "".join(kept)
+
+
 def _format_repl_traceback(exc: BaseException) -> str:
     """
     Format a traceback starting at user code (the first <repl> frame).
@@ -162,7 +191,8 @@ def _format_repl_traceback(exc: BaseException) -> str:
         tb = tb.tb_next
     if tb is None:
         tb = exc.__traceback__
-    return "".join(traceback.format_exception(type(exc), exc, tb))
+    formatted = "".join(traceback.format_exception(type(exc), exc, tb))
+    return _strip_internal_frames(formatted)
 
 
 def _detect_common_errors(

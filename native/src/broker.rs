@@ -430,6 +430,64 @@ impl Broker {
         }
     }
 
+    /// Diagnostic for a server name this broker does not know. Lists only
+    /// configured server *names* (safe identifiers, never command/args/env/url/
+    /// header/credential values) plus their live-transport state, bounded to keep
+    /// the message short. The offending name is control-stripped and truncated.
+    async fn unknown_server_error(&self, name: &str) -> String {
+        // Collect names and their transport keys under the registry lock, then
+        // check live state under the sessions lock; the two locks are never held
+        // together (matching the lock discipline used elsewhere in this broker).
+        let entries: Vec<(String, Option<String>)> = {
+            let registry = self.registry.lock().await;
+            registry
+                .servers
+                .iter()
+                .map(|(n, cfg)| (n.clone(), transport_key(cfg).ok()))
+                .collect()
+        };
+        let sessions = self.sessions.lock().await;
+        let configured: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+        let connected: Vec<String> = entries
+            .iter()
+            .filter(|(_, key)| {
+                key.as_ref().is_some_and(|key| {
+                    sessions
+                        .get(key)
+                        .and_then(|slot| slot.try_lock().ok())
+                        .is_some_and(|guard| guard.as_ref().is_some_and(|s| !s.is_closed()))
+                })
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        // Bound any user- or config-derived text: strip control characters and
+        // cap the length so a hostile name or a large registry cannot bloat the
+        // diagnostic. Names are identifiers; values are never emitted.
+        let bound = |s: &str| -> String {
+            let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+            if cleaned.len() > 200 {
+                let mut out: String = cleaned.chars().take(200).collect();
+                out.push_str("...");
+                out
+            } else {
+                cleaned
+            }
+        };
+        let names = |list: &[String]| -> String {
+            if list.is_empty() {
+                "[]".to_string()
+            } else {
+                bound(&format!("[{}]", list.join(", ")))
+            }
+        };
+        format!(
+            "Unknown or unauthorized MCP server '{}'; configured: {}; connected: {}. Use mcp.servers() and explicit --config, then mcp.refresh()",
+            bound(name),
+            names(&configured),
+            names(&connected),
+        )
+    }
+
     pub async fn dispatch_with_context(
         &self,
         session_id: &str,
@@ -473,7 +531,14 @@ impl Broker {
                     .get("server")
                     .and_then(Value::as_str)
                     .ok_or("server must be a string")?;
-                let cfg = self.registry.lock().await.servers.get(name).cloned().ok_or("Unknown or unauthorized MCP server; use mcp.servers() and explicit --config, then mcp.refresh()")?;
+                // Clone the lookup in a `let` so the registry guard drops at
+                // statement end; matching on the scrutinee would keep the lock
+                // held into the arms and deadlock the error path's re-lock.
+                let cfg = self.registry.lock().await.servers.get(name).cloned();
+                let cfg = match cfg {
+                    Some(cfg) => cfg,
+                    None => return Err(self.unknown_server_error(name).await),
+                };
                 let budget = params
                     .get("timeout")
                     .and_then(Value::as_f64)
@@ -2154,6 +2219,50 @@ mod tests {
         let rendered = explanation.to_string();
         assert!(!rendered.contains("private.invalid") && !rendered.contains("do-not-emit"));
     }
+    #[tokio::test]
+    async fn unknown_server_diagnostic_lists_names_without_exposing_values() {
+        let project = std::env::current_dir().unwrap();
+        let secret: ServerConfig = serde_json::from_value(json!({
+            "type": "http",
+            "url": "https://private.invalid/mcp",
+            "headers": {"Authorization": "Bearer do-not-emit"},
+            "env": {"TOKEN": "secret-value"}
+        }))
+        .unwrap();
+        let broker = Broker::new(Registry {
+            servers: BTreeMap::from([("peer".into(), secret), ("other".into(), ServerConfig {
+                transport: Some("stdio".into()),
+                command: Some("run-secret-binary".into()),
+                args: vec!["--flag".into()],
+                env: BTreeMap::new(),
+                cwd: None,
+                url: None,
+                headers: BTreeMap::new(),
+                disabled: false,
+                broker_allowed: true,
+                allowed_tools: None,
+                oauth: None,
+            })]),
+            config: None,
+            scope: "project".into(),
+            project,
+            present: true,
+            excluded: BTreeMap::new(),
+        });
+        let error = broker
+            .dispatch_with_context("s", "r", "call", json!({"server": "ghost", "tool": "x"}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("peer"), "configured names must be listed: {error}");
+        assert!(error.contains("other"), "configured names must be listed: {error}");
+        assert!(!error.contains("private.invalid"), "url must not leak: {error}");
+        assert!(!error.contains("do-not-emit"), "header must not leak: {error}");
+        assert!(!error.contains("secret-value"), "env must not leak: {error}");
+        assert!(!error.contains("run-secret-binary"), "command must not leak: {error}");
+        assert!(!error.contains("--flag"), "args must not leak: {error}");
+        assert!(error.contains("ghost"), "offending name should be echoed: {error}");
+    }
+
     #[test]
     fn credentials_and_project_bound_transport_identity_preserves_distinctions() {
         let cfg: ServerConfig = serde_json::from_value(json!({"command":"peer","cwd":"/project-a","env":{"TOKEN":"credential-a"},"allowedTools":["read"]})).unwrap();
