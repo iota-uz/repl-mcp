@@ -465,7 +465,10 @@ impl ServerHandler for ReplServer {
                     .dispatch(session.supervisor.session_id(), op, params)
                     .await
             }
-            _ => unreachable!(),
+            _ => Err(format!(
+                "Tool '{}' is listed in build_tools() but has no dispatch handler",
+                request.name
+            )),
         };
         let mut value = result.unwrap_or_else(|error| json!({"error":error}));
         if let Some(session) = session {
