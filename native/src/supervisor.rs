@@ -1285,17 +1285,24 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let (writer, mut actor) = frame_writer(child.stdin.take().unwrap(), child.id().unwrap());
-        let sender = writer.clone();
+        let mut stdout = child.stdout.take().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let (writer, mut actor) = frame_writer(stdin, child.id().unwrap());
         let expected = "🦀".repeat(100_000);
         let payload = json!({"value":expected});
-        let caller = tokio::spawn(async move { send(&sender, &payload).await });
-        // cat's full stdout backpressures stdin until the parent starts draining.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(!caller.is_finished());
-        caller.abort();
-        let _ = caller.await;
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut bytes = serde_json::to_vec(&payload).unwrap();
+        bytes.push(b'\n');
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            writer.sender.send((bytes, ack)).await.is_ok(),
+            "writer closed"
+        );
+        // The caller is cancelled after its frame was accepted: dropping the
+        // completion receiver must not affect the already-accepted frame.
+        // (A sub-1 MiB frame cannot be forced to block: Linux grows pipes up to
+        // pipe-max-size, which equals FRAME_LIMIT, so timing assertions flake.)
+        drop(ack_rx);
+        let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
             .await
