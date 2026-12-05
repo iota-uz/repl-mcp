@@ -246,7 +246,9 @@ def create_server(
             reset: Clear namespace (keeps sh/mcp helpers)
             timeout: Max execution seconds (default 120). Enforced for real:
                      runaway code is interrupted (KeyboardInterrupt) with
-                     namespace state preserved.
+                     namespace state preserved. A single long C/native call may
+                     not observe the interrupt until it returns; past the grace
+                     window the worker restarts and state is cleared.
 
         Returns:
             Plain text output (stdout, return value, or error message)
