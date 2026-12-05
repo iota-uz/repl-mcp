@@ -251,8 +251,19 @@ fn merge(
         if foreign && entry.get("brokerAllowed").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        let mut cfg: ServerConfig = serde_json::from_value(entry.clone()).map_err(|_| {
-            format!("Invalid configuration for server {name}; check documented fields and types")
+        let mut cfg: ServerConfig = serde_json::from_value(entry.clone()).map_err(|error| {
+            // "unknown field" diagnostics name only the offending key and the
+            // allowed field names, never a value, so they are safe to surface
+            // verbatim. Any other serde error (e.g. "invalid type") may embed a
+            // value and must stay redacted.
+            let message = error.to_string();
+            if message.starts_with("unknown field") {
+                format!("Invalid configuration for server {name}: {message}")
+            } else {
+                format!(
+                    "Invalid configuration for server {name}; check documented fields and types"
+                )
+            }
         })?;
         if cfg.disabled {
             out.remove(name);
@@ -543,5 +554,31 @@ mod tests {
         merge(&mut out,Some(&serde_json::json!({"fixture":{"command":"python","args":["/projects/repl_mcp/tests/fixture.py"]},"self":{"command":"python","args":["-m","repl_mcp.repl_mcp_server"]}})),Path::new("."),false).unwrap();
         assert!(out.contains_key("fixture"));
         assert!(!out.contains_key("self"));
+    }
+    #[test]
+    fn unknown_field_diagnostic_names_typo_without_leaking_values() {
+        let mut out = BTreeMap::new();
+        // A misspelled field name is safe to surface: the error names the
+        // offending key and the allowed keys, never a value.
+        let error = merge(
+            &mut out,
+            Some(&serde_json::json!({"x":{"comand":"echo hi"}})),
+            Path::new("."),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("comand"));
+        assert!(error.contains("command"));
+        // A type error must stay redacted: "do-not-emit-secret-value" is a
+        // stand-in for a secret and must not appear in the diagnostic.
+        let mut out2 = BTreeMap::new();
+        let error2 = merge(
+            &mut out2,
+            Some(&serde_json::json!({"x":{"args":"do-not-emit-secret-value"}})),
+            Path::new("."),
+            false,
+        )
+        .unwrap_err();
+        assert!(!error2.contains("do-not-emit-secret-value"));
     }
 }
