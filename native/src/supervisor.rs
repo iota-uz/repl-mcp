@@ -761,6 +761,9 @@ impl Supervisor {
             Self::stop(&mut slot).await;
         }
         let cleared = slot.is_none();
+        // Restore an auto-checkpoint only when respawning after a crash, never on
+        // an explicit reset or the first launch of a session.
+        let restore = cleared && !fresh && !reset;
         if cleared && !fresh {
             match self.spawn(true).await {
                 Ok(worker) => *slot = Some(worker),
@@ -827,7 +830,7 @@ impl Supervisor {
             );
         }
         let mut command =
-            json!({"type":"execute","id":id,"code":code,"reset":false,"timeout":timeout});
+            json!({"type":"execute","id":id,"code":code,"reset":false,"restore":restore,"timeout":timeout});
         if let Some(extra) = extra.as_object() {
             command.as_object_mut().unwrap().extend(extra.clone());
         }

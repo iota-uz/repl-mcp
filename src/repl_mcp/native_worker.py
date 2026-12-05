@@ -34,7 +34,9 @@ PREVIEW_BYTES = 20_000
 MAX_PENDING_RPC = 64
 CHECKPOINT_BYTES = 256 * 1024
 CHECKPOINT_ITEMS = 256
-RESERVED_NAMES = {"sh", "mcp", "checkpoint", "restore", "repl_history", "repl_source", "repl_namespace", "artifact", "artifact_read", "artifact_save", "artifact_forward", "artifact_delete", "__name__", "__file__", "__builtins__", "__repl_result__"}
+DILL_VALUE_BYTES = 8 * 1024 * 1024
+DILL_TOTAL_BYTES = 32 * 1024 * 1024
+RESERVED_NAMES = {"sh", "mcp", "checkpoint", "restore", "snapshot_status", "repl_history", "repl_source", "repl_namespace", "artifact", "artifact_read", "artifact_save", "artifact_forward", "artifact_delete", "__name__", "__file__", "__builtins__", "__repl_result__"}
 RUN_CONTEXT = contextvars.ContextVar("repl_run", default=None)
 SOURCE_RUNS = 64
 SOURCE_BYTES = 1024 * 1024
@@ -355,6 +357,17 @@ class Worker:
         self.namespace = {"__name__": "__repl__", "mcp": MCPBridge(self), "sh": self.sh,
                           "checkpoint": self.checkpoint, "restore": self.restore,
                           "repl_history": self.repl_history, "repl_source": self.repl_source}
+        self.checkpoint_path = os.environ.get("REPL_MCP_CHECKPOINT") or None
+        self.snapshot_format = (os.environ.get("REPL_MCP_CHECKPOINT_FORMAT") or "json").strip().lower()
+        if self.snapshot_format not in ("json", "dill"):
+            self.snapshot_format = "json"
+        self.pending_restore = None
+        self.snapshot_restore = None
+        self.snapshot_last = None
+        if self.checkpoint_path:
+            self.checkpoint_path = os.path.abspath(os.path.expanduser(self.checkpoint_path))
+            if os.path.exists(self.checkpoint_path):
+                self.pending_restore = self.checkpoint_path
         self.namespace.update(self.extra_helpers())
         self.install_process_tracking()
 
@@ -385,7 +398,8 @@ class Worker:
     def extra_helpers(self):
         return {"repl_namespace": self.repl_namespace, "artifact": self.artifact,
                 "artifact_read": self.artifact_read, "artifact_save": self.artifact_save,
-                "artifact_forward": self.artifact_forward, "artifact_delete": self.artifact_delete}
+                "artifact_forward": self.artifact_forward, "artifact_delete": self.artifact_delete,
+                "snapshot_status": self.snapshot_status}
 
     def repl_namespace(self):
         """Bounded metadata only: no user repr, attributes, iteration or sizing."""
@@ -552,11 +566,16 @@ class Worker:
         threading.Thread(target=reap, name="worker-child-reaper", daemon=True).start()
 
     def checkpoint(self, path):
-        """Atomically save bounded JSON-safe variables; never pickle or replay code.
+        """Atomically save bounded namespace variables.
 
-        Imports, functions, custom objects and large/deep values are reported as
-        skipped. Call explicitly before risky work; snapshots may contain secrets.
+        JSON (default) stores only builtin-safe values. With
+        REPL_MCP_CHECKPOINT_FORMAT=dill, arbitrary picklable objects are stored
+        via dill; loading such a file executes code and must only be used with
+        files this worker created. Call explicitly before risky work; snapshots
+        may contain secrets.
         """
+        if self.snapshot_format == "dill":
+            return self._checkpoint_dill(path)
         values, skipped = {}, {}
         count = 0
         for name, value in self.namespace.items():
@@ -596,12 +615,20 @@ class Worker:
         return {"saved": len(values), "skipped": skipped, "omitted": record["omitted"]}
 
     def restore(self, path):
-        """Validate a bounded JSON checkpoint before merging safe variables.
+        """Validate a bounded checkpoint before merging variables.
 
-        Existing other variables remain. Helpers cannot be replaced. No modules,
-        functions, classes, tasks, open handles or external effects are restored.
+        JSON checkpoints restore only safe builtin values; dill checkpoints
+        (detected by the file header) deserialize arbitrary objects and execute
+        code, so only load files this worker created. Existing other variables
+        remain; helpers cannot be replaced; tasks and open handles are not
+        restored.
         """
-        with open(os.path.expanduser(os.fspath(path)), "rb") as stream:
+        target = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        with open(target, "rb") as stream:
+            head = stream.read(1)
+        if head != b"{":
+            return self._restore_dill(target)
+        with open(target, "rb") as stream:
             encoded = stream.read(CHECKPOINT_BYTES + 1)
         if len(encoded) > CHECKPOINT_BYTES:
             raise ValueError("Checkpoint exceeds 256 KiB")
@@ -618,6 +645,83 @@ class Worker:
             validated[name] = safe_value(value)
         self.namespace.update(validated)
         return {"restored": len(validated), "state": "merged"}
+
+    def _checkpoint_dill(self, path):
+        try:
+            import dill
+        except ImportError as exc:
+            raise RuntimeError("REPL_MCP_CHECKPOINT_FORMAT=dill requires the 'dill' package") from exc
+        values, skipped = {}, {}
+        total = omitted = 0
+        for index, (name, value) in enumerate(self.namespace.items()):
+            if index >= CHECKPOINT_ITEMS:
+                omitted = max(0, len(self.namespace) - index)
+                break
+            if name in RESERVED_NAMES or type(name) is not str or len(name) > 256:
+                continue
+            try:
+                blob = dill.dumps(value, recurse=True)
+            except BaseException as exc:
+                skipped[name] = f"{type(exc).__name__}: {exc}"[:200]
+                continue
+            if len(blob) > DILL_VALUE_BYTES:
+                skipped[name] = "value exceeds 8 MiB"
+                continue
+            if total + len(blob) > DILL_TOTAL_BYTES:
+                omitted += 1
+                continue
+            values[name] = blob
+            total += len(blob)
+        record = {"format": "repl-dill-v1", "values": values, "skipped": skipped, "omitted": omitted}
+        encoded = dill.dumps(record, recurse=True)
+        target = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        temporary = target + "." + uuid.uuid4().hex + ".part"
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary)
+        return {"saved": len(values), "skipped": skipped, "omitted": omitted, "bytes": len(encoded)}
+
+    def _restore_dill(self, path):
+        try:
+            import dill
+        except ImportError as exc:
+            raise RuntimeError("REPL_MCP_CHECKPOINT_FORMAT=dill requires the 'dill' package") from exc
+        if os.path.getsize(path) > DILL_TOTAL_BYTES + 1024 * 1024:
+            raise ValueError("Dill checkpoint exceeds 33 MiB")
+        with open(path, "rb") as stream:
+            record = dill.load(stream)
+        if type(record) is not dict or record.get("format") != "repl-dill-v1":
+            raise ValueError("Unsupported checkpoint format; expected repl-dill-v1")
+        values = record.get("values")
+        if type(values) is not dict or len(values) > CHECKPOINT_ITEMS:
+            raise ValueError("Checkpoint values must contain at most 256 variables")
+        validated, skipped = {}, {}
+        for name, blob in values.items():
+            if type(name) is not str or len(name) > 256 or name in RESERVED_NAMES:
+                raise ValueError("Checkpoint contains invalid or reserved variable names")
+            if type(blob) is not bytes:
+                raise ValueError("Dill checkpoint values must be bytes")
+            try:
+                validated[name] = dill.loads(blob)
+            except BaseException as exc:
+                skipped[name] = f"{type(exc).__name__}: {exc}"[:200]
+        self.namespace.update(validated)
+        result = {"restored": len(validated), "state": "merged"}
+        if skipped:
+            result["skipped"] = skipped
+        return result
+
+    def snapshot_status(self):
+        """Report the auto-checkpoint path and last restore/checkpoint outcomes."""
+        return {"path": self.checkpoint_path, "format": self.snapshot_format,
+                "restore": self.snapshot_restore, "last_checkpoint": self.snapshot_last}
 
     def send(self, frame):
         encoded = json.dumps(frame, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
@@ -800,6 +904,13 @@ class Worker:
     def execute(self, frame):
         identifier = frame["id"]
         self.run_id = identifier
+        if self.pending_restore is not None and "restore" in frame:
+            path, self.pending_restore = self.pending_restore, None
+            if frame.get("restore"):
+                try:
+                    self.snapshot_restore = self.restore(path)
+                except BaseException as exc:
+                    self.snapshot_restore = {"error": f"{type(exc).__name__}: {exc}"}
         started = time.monotonic()
         stdout = BoundedCapture(self, identifier, "stdout")
         stderr = BoundedCapture(self, identifier, "stderr")
@@ -962,6 +1073,11 @@ class Worker:
         result["stdout"], result["stderr"] = stdout.getvalue(), stderr.getvalue()
         result["truncated"].update(stdout=stdout.truncated, stderr=stderr.truncated)
         result["elapsed_ms"] = (time.monotonic() - started) * 1000
+        if self.checkpoint_path and result["success"]:
+            try:
+                self.snapshot_last = self.checkpoint(self.checkpoint_path)
+            except BaseException as exc:
+                self.snapshot_last = {"error": f"{type(exc).__name__}: {exc}"}
         self.send({"type": "result", "id": identifier, "result": result})
         if fatal_background:
             self.cleanup_children()
