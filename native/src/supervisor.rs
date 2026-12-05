@@ -1121,10 +1121,47 @@ fn worker_rss(pid: u32) -> Option<u64> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("repl-mcp native lifecycle currently supports Linux and macOS only");
 
+/// Resolve a spawnable guardian path, surviving a binary replaced while serving.
+fn guardian_path_for(exe: PathBuf) -> PathBuf {
+    let is_deleted = exe.to_string_lossy().ends_with(" (deleted)");
+    if !is_deleted {
+        return exe;
+    }
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)"))
+    }
+}
+
+#[cfg(test)]
+mod guardian_path_tests {
+    use super::guardian_path_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn deleted_path_uses_live_proc_exe_on_linux() {
+        let path = guardian_path_for(PathBuf::from("/tmp/repl-mcp (deleted)"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(path, PathBuf::from("/proc/self/exe"));
+        } else {
+            assert_eq!(path, PathBuf::from("/tmp/repl-mcp"));
+        }
+    }
+
+    #[test]
+    fn normal_path_is_unchanged() {
+        let path = guardian_path_for(PathBuf::from("/tmp/repl-mcp"));
+        assert_eq!(path, PathBuf::from("/tmp/repl-mcp"));
+    }
+}
+
 /// Independent parent-death watcher; does not execute Python or require its GIL.
 pub fn spawn_guardian(pid: u32) -> Result<Child, String> {
-    let mut command =
-        Command::new(std::env::current_exe().map_err(|_| "Cannot locate native guardian")?);
+    let executable = std::env::current_exe()
+        .map(PathBuf::from)
+        .map_err(|_| "Cannot locate native guardian".to_string())?;
+    let mut command = Command::new(guardian_path_for(executable));
     #[cfg(not(test))]
     command.args(["--internal-guardian", &pid.to_string()]);
     #[cfg(test)]
@@ -1161,7 +1198,7 @@ pub fn spawn_guardian(pid: u32) -> Result<Child, String> {
     }
     command
         .spawn()
-        .map_err(|_| "Cannot start native process guardian".into())
+        .map_err(|error| format!("Cannot start native process guardian: {error}"))
 }
 
 /// Independent parent-death watcher; does not execute Python or require its GIL.
