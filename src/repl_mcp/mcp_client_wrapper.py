@@ -229,6 +229,15 @@ class MCPClientWrapper:
                 raise TimeoutError(
                     f"MCP bridge call timed out after {timeout}s"
                 ) from None
+            except BaseException:
+                # Any *other* abnormal exit (KeyboardInterrupt from an exec
+                # timeout, SystemExit, ...) must cancel the scheduled coroutine
+                # too. Otherwise the in-flight call is orphaned on the shared
+                # owner loop and keeps the loop-affine ClientSession busy, which
+                # wedges every later call to that server until a kernel restart
+                # (issue #7).
+                future.cancel()
+                raise
 
         # Nothing connected yet: private loop is safe (no loop-affine state)
         return asyncio.run(coro)
