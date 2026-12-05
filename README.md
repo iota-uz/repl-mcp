@@ -160,6 +160,12 @@ JSON snapshot is written atomically, and after an unexpected worker crash (not a
 explicit `reset: true`) the next execution restores it before running code.
 `snapshot_status()` reports the path and the last restore/checkpoint outcome.
 Checkpoint files may contain secrets and are created with mode 0600.
+
+Set `REPL_MCP_CHECKPOINT_FORMAT=dill` to store arbitrary picklable values
+(functions, classes, instances) via the optional `dill` package instead of the
+restricted JSON format. This is never the default: loading a dill checkpoint
+executes code, so only restore files the worker created. Caps: 8 MiB per value,
+32 MiB total, 256 items; unpicklable values are reported as skipped.
 `repl_history()` lists source IDs/line counts; `repl_source(run_id)` explicitly retrieves
 retained code. Source/linecache storage is capped at 64 runs and 1 MiB, never journalled.
 
